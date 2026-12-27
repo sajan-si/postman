@@ -27,7 +27,12 @@ function loadStore() {
   catch { return structuredClone(emptyStore); }
 }
 let store = memoryOnly ? structuredClone(emptyStore) : loadStore();
-function saveStore() {
+const instanceId = crypto.randomUUID();
+let contactsVersion = 0;
+let activityVersion = 0;
+function saveStore(section = 'activity') {
+  if (section === 'contacts') contactsVersion++;
+  else activityVersion++;
   if (memoryOnly) return;
   const tmp = DATA_FILE + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
@@ -89,9 +94,27 @@ if (ADMIN_USER && ADMIN_PASSWORD) {
   });
 }
 
+app.use('/api', (_req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/api/status', (_req, res) => res.json({ state: waState, qr: qrDataUrl, error: waError, campaignRunning: Boolean(activeCampaign), activeCampaignId: activeCampaign }));
+app.get('/api/dashboard', (req, res) => {
+  const sameInstance = req.query.instance === instanceId;
+  const changedContacts = !sameInstance || req.query.contacts !== String(contactsVersion);
+  const changedActivity = !sameInstance || req.query.activity !== String(activityVersion);
+  res.json({
+    instanceId, contactsVersion, activityVersion, memoryOnly,
+    state: waState, qr: qrDataUrl, error: waError, campaignRunning: Boolean(activeCampaign),
+    ...(changedContacts && { contacts: store.contacts }),
+    ...(changedActivity && {
+      campaigns: store.campaigns.slice(-20).reverse().map(({ id, name, status, sent, total }) => ({ id, name, status, sent, total })),
+      messages: store.messages.slice(-30).reverse().map(({ name, status, text }) => ({ name, status, text: text?.slice(0, 100) }))
+    })
+  });
+});
 app.post('/api/logout', async (_req, res) => {
   if (activeCampaign) return res.status(409).json({ error: 'Stop the active campaign before switching WhatsApp accounts.' });
   try {
@@ -112,41 +135,55 @@ app.post('/api/contacts', (req, res) => {
   if (!name?.trim() || cleanPhone.length < 8 || cleanPhone.length > 15) return res.status(400).json({ error: 'Enter a name and a valid phone number with country code.' });
   if (store.contacts.some(c => c.phone === cleanPhone)) return res.status(409).json({ error: 'This phone number already exists.' });
   const contact = { id: id(), name: name.trim(), phone: cleanPhone, optedIn: optedIn === true, createdAt: new Date().toISOString() };
-  store.contacts.push(contact); saveStore(); res.status(201).json(contact);
+  store.contacts.push(contact); saveStore('contacts'); res.status(201).json(contact);
 });
 app.post('/api/contacts/import', (req, res) => {
   const rows = Array.isArray(req.body?.contacts) ? req.body.contacts : [];
   if (rows.length > 2000) return res.status(400).json({ error: 'Import is limited to 2,000 rows at a time.' });
+  if (memoryOnly && activeCampaign) return res.status(409).json({ error: 'Wait for the current campaign to finish before uploading a new list.' });
+  const nextContacts = memoryOnly ? [] : store.contacts;
+  const knownPhones = new Set(nextContacts.map(contact => contact.phone));
   let added = 0, skipped = 0;
   for (const row of rows) {
     const phone = String(row.phone || '').replace(/[^\d]/g, ''), name = String(row.name || '').trim();
-    if (!name || phone.length < 8 || phone.length > 15 || store.contacts.some(c => c.phone === phone)) { skipped++; continue; }
-    store.contacts.push({ id: id(), name, phone, optedIn: row.optedIn === true, createdAt: new Date().toISOString() }); added++;
+    if (!name || phone.length < 8 || phone.length > 15 || knownPhones.has(phone)) { skipped++; continue; }
+    knownPhones.add(phone);
+    nextContacts.push({ id: id(), name, phone, optedIn: row.optedIn === true, createdAt: new Date().toISOString() }); added++;
   }
-  saveStore(); res.json({ added, skipped });
+  if (added) {
+    store.contacts = nextContacts;
+    saveStore('contacts');
+  }
+  res.json({ added, skipped, ...(memoryOnly && added > 0 && { replaced: true }) });
 });
 app.patch('/api/contacts/:id/consent', (req, res) => {
   const contact = store.contacts.find(c => c.id === req.params.id);
   if (!contact) return res.status(404).json({ error: 'Contact not found.' });
   if (typeof req.body?.optedIn !== 'boolean') return res.status(400).json({ error: 'optedIn must be true or false.' });
   contact.optedIn = req.body.optedIn;
-  saveStore(); res.json(contact);
+  saveStore('contacts'); res.json(contact);
 });
-app.delete('/api/contacts/:id', (req, res) => { store.contacts = store.contacts.filter(c => c.id !== req.params.id); saveStore(); res.json({ ok: true }); });
+app.delete('/api/contacts/:id', (req, res) => { store.contacts = store.contacts.filter(c => c.id !== req.params.id); saveStore('contacts'); res.json({ ok: true }); });
 app.get('/api/campaigns', (_req, res) => res.json(store.campaigns.slice().reverse()));
 app.get('/api/messages', (_req, res) => res.json(store.messages.slice(-300).reverse()));
 async function wait(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 async function runCampaign(campaign) {
   activeCampaign = campaign.id; pauseRequested = false; stopRequested = false;
   campaign.status = 'running'; campaign.startedAt = new Date().toISOString(); saveStore();
-  const recipients = store.contacts.filter(c => campaign.contactIds.includes(c.id));
+  const selectedIds = new Set(campaign.contactIds);
+  const recipients = store.contacts.filter(c => selectedIds.has(c.id));
   campaign.total = recipients.length; campaign.sent = 0; campaign.failed = 0; saveStore();
   for (const contact of recipients) {
-    while (pauseRequested && !stopRequested) { campaign.status = 'paused'; saveStore(); await wait(500); }
+    if (pauseRequested) {
+      campaign.status = 'paused'; saveStore();
+      while (pauseRequested && !stopRequested) await wait(500);
+      if (!stopRequested) { campaign.status = 'running'; saveStore(); }
+    }
     if (stopRequested) break;
+    if (!contact.optedIn || !store.contacts.includes(contact)) continue;
     if (waState !== 'ready') { campaign.status = 'interrupted'; campaign.error = 'WhatsApp disconnected. Reconnect and start a new campaign.'; break; }
     const body = campaign.text.replaceAll('{name}', contact.name).replaceAll('{phone}', contact.phone);
-    const message = { id: id(), campaignId: campaign.id, contactId: contact.id, name: contact.name, phone: contact.phone, text: body, status: 'sending', createdAt: new Date().toISOString() };
+    const message = { id: id(), campaignId: campaign.id, contactId: contact.id, name: contact.name, phone: contact.phone, text: memoryOnly ? body.slice(0, 100) : body, status: 'sending', createdAt: new Date().toISOString() };
     store.messages.push(message); saveStore();
     try {
       const sent = await client.sendMessage(`${contact.phone}@c.us`, body);
@@ -166,9 +203,14 @@ app.post('/api/campaigns', (req, res) => {
   if (!String(text || '').trim()) return res.status(400).json({ error: 'Message text is required.' });
   if (!Array.isArray(contactIds) || contactIds.length === 0) return res.status(400).json({ error: 'Select at least one contact.' });
   if (consentConfirmed !== true) return res.status(400).json({ error: 'Confirm that all selected recipients have agreed to receive these messages.' });
-  const chosen = store.contacts.filter(c => c.optedIn === true && contactIds.includes(c.id));
+  const selectedIds = new Set(contactIds);
+  const chosen = store.contacts.filter(c => c.optedIn === true && selectedIds.has(c.id));
   if (!chosen.length) return res.status(400).json({ error: 'No selected contacts with recorded opt-in were found.' });
   const campaign = { id: id(), name: String(name || 'Untitled campaign').trim().slice(0, 100), text: String(text).slice(0, 4000), contactIds: chosen.map(c => c.id), delayMs: Math.max(5000, Math.min(60000, Number(delaySeconds || 15) * 1000)), status: 'queued', total: chosen.length, sent: 0, failed: 0, createdAt: new Date().toISOString() };
+  if (memoryOnly) {
+    store.campaigns = [];
+    store.messages = [];
+  }
   store.campaigns.push(campaign); saveStore();
   runCampaign(campaign).catch(err => { campaign.status = 'error'; campaign.error = err.message; saveStore(); activeCampaign = null; });
   res.status(202).json({ id: campaign.id, status: 'queued', total: campaign.total });
@@ -176,7 +218,25 @@ app.post('/api/campaigns', (req, res) => {
 app.post('/api/campaigns/pause', (_req, res) => { if (!activeCampaign) return res.status(409).json({ error: 'No campaign is running.' }); pauseRequested = true; res.json({ ok: true }); });
 app.post('/api/campaigns/resume', (_req, res) => { if (!activeCampaign) return res.status(409).json({ error: 'No campaign is running.' }); pauseRequested = false; res.json({ ok: true }); });
 app.post('/api/campaigns/stop', (_req, res) => { if (!activeCampaign) return res.status(409).json({ error: 'No campaign is running.' }); stopRequested = true; pauseRequested = false; res.json({ ok: true }); });
+app.get('/api/campaigns/:id/results.csv', (req, res) => {
+  const campaign = store.campaigns.find(entry => entry.id === req.params.id);
+  if (!campaign) return res.status(404).json({ error: 'Campaign results are no longer available.' });
+  const csvField = value => {
+    const text = String(value ?? '');
+    const safeText = /^\s*[=+\-@\t\r]/.test(text) ? "'" + text : text;
+    return '"' + safeText.replaceAll('"', '""') + '"';
+  };
+  const rows = store.messages.filter(message => message.campaignId === campaign.id);
+  const csv = ['phone,name,status,sent_at', ...rows.map(message =>
+    [message.phone, message.name, message.status, message.sentAt].map(csvField).join(',')
+  )].join('\r\n');
+  res.attachment(`campaign-${campaign.id}.csv`).type('text/csv').send(csv);
+});
 app.get('/api/export', (_req, res) => { res.setHeader('Content-Disposition', 'attachment; filename="e-postman-backup.json"'); res.json(store); });
 app.use((_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 app.listen(PORT, HOST, () => console.log(`E-postman running on ${HOST}:${PORT}`));
-process.on('SIGINT', async () => { try { await client.destroy(); } finally { process.exit(0); } });
+async function shutdown() {
+  try { await client.destroy(); } finally { process.exit(0); }
+}
+process.once('SIGINT', shutdown);
+process.once('SIGTERM', shutdown);
