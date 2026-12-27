@@ -49,7 +49,10 @@ function createWhatsAppClient() {
     puppeteer: {
       headless: true,
       ...(process.env.PUPPETEER_EXECUTABLE_PATH ? { executablePath: process.env.PUPPETEER_EXECUTABLE_PATH } : {}),
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+      args: [
+        '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
+        ...(memoryOnly ? ['--disable-gpu', '--renderer-process-limit=1'] : [])
+      ]
     }
   });
   instance.on('qr', async qr => { qrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 }); waState = 'qr'; waError = null; });
