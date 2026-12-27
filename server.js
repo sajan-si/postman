@@ -6,11 +6,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 
-const { Client, LocalAuth } = whatsapp;
+const { Client, LocalAuth, NoAuth } = whatsapp;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
+const memoryOnly = process.env.STORE_IN_MEMORY === 'true';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const AUTH_DIR = process.env.WWEBJS_AUTH_DIR || path.join(__dirname, '.wwebjs_auth');
 const DATA_FILE = path.join(DATA_DIR, 'store.json');
@@ -19,14 +20,15 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 if (process.env.NODE_ENV === 'production' && (!ADMIN_USER || !ADMIN_PASSWORD)) {
   throw new Error('Set ADMIN_USER and ADMIN_PASSWORD before running in production.');
 }
-fs.mkdirSync(DATA_DIR, { recursive: true });
+if (!memoryOnly) fs.mkdirSync(DATA_DIR, { recursive: true });
 const emptyStore = { contacts: [], campaigns: [], messages: [] };
 function loadStore() {
   try { return { ...emptyStore, ...JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) }; }
   catch { return structuredClone(emptyStore); }
 }
-let store = loadStore();
+let store = memoryOnly ? structuredClone(emptyStore) : loadStore();
 function saveStore() {
+  if (memoryOnly) return;
   const tmp = DATA_FILE + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
   fs.renameSync(tmp, DATA_FILE);
@@ -37,7 +39,7 @@ let waState = 'initializing', qrDataUrl = null, waError = null;
 let activeCampaign = null, pauseRequested = false, stopRequested = false;
 function createWhatsAppClient() {
   const instance = new Client({
-    authStrategy: new LocalAuth({ clientId: 'e-postman', dataPath: AUTH_DIR }),
+    authStrategy: memoryOnly ? new NoAuth() : new LocalAuth({ clientId: 'e-postman', dataPath: AUTH_DIR }),
     puppeteer: {
       headless: true,
       ...(process.env.PUPPETEER_EXECUTABLE_PATH ? { executablePath: process.env.PUPPETEER_EXECUTABLE_PATH } : {}),
@@ -164,8 +166,8 @@ app.post('/api/campaigns', (req, res) => {
   if (!String(text || '').trim()) return res.status(400).json({ error: 'Message text is required.' });
   if (!Array.isArray(contactIds) || contactIds.length === 0) return res.status(400).json({ error: 'Select at least one contact.' });
   if (consentConfirmed !== true) return res.status(400).json({ error: 'Confirm that all selected recipients have agreed to receive these messages.' });
-  const chosen = store.contacts.filter(c => contactIds.includes(c.id));
-  if (!chosen.length) return res.status(400).json({ error: 'No valid selected contacts were found.' });
+  const chosen = store.contacts.filter(c => c.optedIn === true && contactIds.includes(c.id));
+  if (!chosen.length) return res.status(400).json({ error: 'No selected contacts with recorded opt-in were found.' });
   const campaign = { id: id(), name: String(name || 'Untitled campaign').trim().slice(0, 100), text: String(text).slice(0, 4000), contactIds: chosen.map(c => c.id), delayMs: Math.max(5000, Math.min(60000, Number(delaySeconds || 15) * 1000)), status: 'queued', total: chosen.length, sent: 0, failed: 0, createdAt: new Date().toISOString() };
   store.campaigns.push(campaign); saveStore();
   runCampaign(campaign).catch(err => { campaign.status = 'error'; campaign.error = err.message; saveStore(); activeCampaign = null; });
