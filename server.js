@@ -45,6 +45,7 @@ let activeCampaign = null, pauseRequested = false, stopRequested = false;
 function createWhatsAppClient() {
   const instance = new Client({
     authStrategy: memoryOnly ? new NoAuth() : new LocalAuth({ clientId: 'e-postman', dataPath: AUTH_DIR }),
+    ...(memoryOnly && { authTimeoutMs: 120000 }),
     puppeteer: {
       headless: true,
       ...(process.env.PUPPETEER_EXECUTABLE_PATH ? { executablePath: process.env.PUPPETEER_EXECUTABLE_PATH } : {}),
